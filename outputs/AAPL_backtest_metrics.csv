@@ -1,0 +1,2 @@
+initial_capital,final_value,total_return_pct,annualized_return_pct,benchmark_return_pct,sharpe_ratio,max_drawdown_pct,trade_count,winning_trade_count,win_rate_pct
+10000.0,17468.348402764397,74.68348402764397,11.795374583326224,140.64974577639114,0.7091771053015349,-22.6337243496041,85.0,17.0,40.476190476190474
