@@ -1,4 +1,4 @@
-"""Trading signal generation built around the original MACD philosophy."""
+"""Confirmation-based trading signal generation."""
 
 from __future__ import annotations
 
@@ -14,13 +14,42 @@ class SignalConfig:
     """Thresholds for the smart signal engine."""
 
     macd_mode_days: int = 14
-    rsi_oversold: float = 30.0
-    rsi_overbought: float = 70.0
+    rsi_buy_threshold: float = 35.0
+    rsi_sell_threshold: float = 70.0
+    adx_trend_threshold: float = 20.0
+    adx_weak_threshold: float = 16.0
+    volume_confirmation_ratio: float = 1.1
     volume_spike_ratio: float = 1.5
+    sentiment_threshold: float = 0.15
+    min_buy_confirmations: int = 4
+    min_sell_confirmations: int = 3
+    min_signal_confidence: float = 55.0
+    min_signal_gap: int = 3
 
 
 class SignalEngine:
     """Create original MACD decisions and richer multi-factor signals."""
+
+    buy_weights = {
+        "RSI_Recovering": 1.2,
+        "MACD_Bullish": 1.5,
+        "Price_Above_SMA50": 1.1,
+        "Volume_Confirmed": 0.8,
+        "ADX_Bullish": 1.2,
+        "Supertrend_Bullish": 1.0,
+        "VWAP_Bullish": 0.7,
+        "Sentiment_Bullish": 0.5,
+    }
+    sell_weights = {
+        "RSI_Overbought": 1.1,
+        "MACD_Bearish": 1.5,
+        "Price_Below_SMA20": 1.1,
+        "Trend_Weak": 1.0,
+        "ADX_Bearish": 1.1,
+        "Supertrend_Bearish": 1.0,
+        "VWAP_Bearish": 0.7,
+        "Sentiment_Bearish": 0.5,
+    }
 
     def __init__(self, config: SignalConfig | None = None) -> None:
         self.config = config or SignalConfig()
@@ -31,8 +60,6 @@ class SignalEngine:
         macd = frame["MACD"]
         signal = frame["Signal_Line"]
 
-        # Exact original decision philosophy: buy when MACD is above signal,
-        # sell otherwise. This remains visible for auditability.
         frame["Original_MACD_Decision"] = np.where(macd > signal, "buy", "sell")
 
         bullish_cross = (macd > signal) & (macd.shift(1) <= signal.shift(1))
@@ -50,45 +77,76 @@ class SignalEngine:
         return frame
 
     def generate_signals(self, data: pd.DataFrame) -> pd.DataFrame:
-        """Generate Strong Buy, Buy, Hold, Sell, and Strong Sell labels."""
+        """Generate confirmation-based trade labels and confidence scores."""
         frame = self.add_original_macd_signals(data)
-        score = pd.Series(0, index=frame.index, dtype="float64")
+        confirmations = self._confirmation_frame(frame)
 
-        macd_above_signal = frame["MACD"] > frame["Signal_Line"]
-        score += np.where(macd_above_signal, 1, -1)
-        score += np.where(frame["MACD_Crossover"].eq("bullish"), 2, 0)
-        score += np.where(frame["MACD_Crossover"].eq("bearish"), -2, 0)
+        for column in confirmations.columns:
+            frame[column] = confirmations[column]
 
-        score += np.where(frame["RSI"] <= self.config.rsi_oversold, 2, 0)
-        score += np.where(frame["RSI"] >= self.config.rsi_overbought, -2, 0)
+        bullish_score = self._weighted_score(confirmations, self.buy_weights)
+        bearish_score = self._weighted_score(confirmations, self.sell_weights)
+        bullish_total = sum(self.buy_weights.values())
+        bearish_total = sum(self.sell_weights.values())
 
-        sma20 = frame["SMA_20"]
-        sma50 = frame["SMA_50"]
-        golden_cross = (sma20 > sma50) & (sma20.shift(1) <= sma50.shift(1))
-        death_cross = (sma20 < sma50) & (sma20.shift(1) >= sma50.shift(1))
-        score += np.where(golden_cross, 2, 0)
-        score += np.where(death_cross, -2, 0)
+        frame["Bullish_Confirmations"] = confirmations[list(self.buy_weights)].sum(axis=1)
+        frame["Bearish_Confirmations"] = confirmations[list(self.sell_weights)].sum(axis=1)
+        frame["Bullish_Confidence"] = (bullish_score / bullish_total * 100).clip(0, 100)
+        frame["Bearish_Confidence"] = (bearish_score / bearish_total * 100).clip(0, 100)
+        frame["Signal_Score"] = (
+            frame["Bullish_Confidence"] - frame["Bearish_Confidence"]
+        ).fillna(0)
 
-        trend_up = (frame["Close"] > sma50) & (frame["EMA_Diff"] > 0)
-        trend_down = (frame["Close"] < sma50) & (frame["EMA_Diff"] < 0)
-        score += np.where(trend_up, 1, 0)
-        score += np.where(trend_down, -1, 0)
-
-        volume_spike = frame["Volume_Ratio"] >= self.config.volume_spike_ratio
-        up_day = frame["Daily_Return"] > 0
-        down_day = frame["Daily_Return"] < 0
-        score += np.where(volume_spike & up_day, 1, 0)
-        score += np.where(volume_spike & down_day, -1, 0)
-
-        score += np.where(frame["Momentum_5"] > 0, 1, 0)
-        score += np.where(frame["Momentum_5"] < 0, -1, 0)
-
-        frame["Trend_Confirmed"] = np.where(
-            trend_up, "Uptrend", np.where(trend_down, "Downtrend", "Mixed")
+        buy_ready = (
+            (frame["Bullish_Confirmations"] >= self.config.min_buy_confirmations)
+            & (frame["Bullish_Confidence"] >= self.config.min_signal_confidence)
+            & (frame["Bullish_Confidence"] > frame["Bearish_Confidence"])
+            & frame["MACD_Bullish"]
+            & frame["ADX_Bullish"]
         )
-        frame["Signal_Score"] = score.fillna(0)
-        frame["Trade_Signal"] = frame["Signal_Score"].apply(self._score_to_signal)
+        sell_ready = (
+            (frame["Bearish_Confirmations"] >= self.config.min_sell_confirmations)
+            & (frame["Bearish_Confidence"] >= self.config.min_signal_confidence)
+            & (frame["Bearish_Confidence"] >= frame["Bullish_Confidence"])
+            & (frame["MACD_Bearish"] | frame["Trend_Weak"])
+        )
+
+        strong_buy = buy_ready & (frame["Bullish_Confidence"] >= 75)
+        strong_sell = sell_ready & (frame["Bearish_Confidence"] >= 75)
+
+        raw_signal = np.select(
+            [strong_buy, buy_ready, strong_sell, sell_ready],
+            ["Strong Buy", "Buy", "Strong Sell", "Sell"],
+            default="Hold",
+        )
+        frame["Trade_Signal"] = self._apply_signal_gap(pd.Series(raw_signal, index=frame.index))
+        frame["Signal_Action"] = np.select(
+            [
+                frame["Trade_Signal"].isin(["Strong Buy", "Buy"]),
+                frame["Trade_Signal"].isin(["Strong Sell", "Sell"]),
+            ],
+            ["BUY", "SELL"],
+            default="HOLD",
+        )
+        frame["Signal_Confidence"] = np.where(
+            frame["Signal_Action"].eq("BUY"),
+            frame["Bullish_Confidence"],
+            np.where(
+                frame["Signal_Action"].eq("SELL"),
+                frame["Bearish_Confidence"],
+                np.maximum(frame["Bullish_Confidence"], frame["Bearish_Confidence"]),
+            ),
+        )
+        frame["Trend_Confirmed"] = np.select(
+            [
+                frame["ADX_Bullish"] & frame["Price_Above_SMA50"],
+                frame["ADX_Bearish"] & frame["Price_Below_SMA20"],
+            ],
+            ["Uptrend", "Downtrend"],
+            default="Mixed",
+        )
         frame["Signal_Reason"] = frame.apply(self._build_reason, axis=1)
+        frame["AI_Trade_Explanation"] = frame.apply(self._build_explanation, axis=1)
         frame["Buy_Marker"] = np.where(
             frame["Trade_Signal"].isin(["Strong Buy", "Buy"]), frame["Close"], np.nan
         )
@@ -117,44 +175,113 @@ class SignalEngine:
             "latest_decision": latest,
         }
 
+    def _confirmation_frame(self, frame: pd.DataFrame) -> pd.DataFrame:
+        config = self.config
+        confirmations = pd.DataFrame(index=frame.index)
+
+        rsi = frame["RSI"]
+        confirmations["RSI_Recovering"] = (rsi <= config.rsi_buy_threshold) & (
+            rsi.diff() > 0
+        )
+        confirmations["RSI_Overbought"] = (rsi >= config.rsi_sell_threshold) & (
+            rsi.diff() <= 0
+        )
+
+        histogram = frame["MACD_Histogram"]
+        confirmations["MACD_Bullish"] = (
+            frame["MACD_Crossover"].eq("bullish")
+            | ((frame["MACD"] > frame["Signal_Line"]) & (histogram.diff() > 0))
+        )
+        confirmations["MACD_Bearish"] = (
+            frame["MACD_Crossover"].eq("bearish")
+            | ((frame["MACD"] < frame["Signal_Line"]) & (histogram.diff() < 0))
+        )
+
+        confirmations["Price_Above_SMA50"] = frame["Close"] > frame["SMA_50"]
+        confirmations["Price_Below_SMA20"] = frame["Close"] < frame["SMA_20"]
+        confirmations["Volume_Confirmed"] = (
+            frame.get("Volume_Ratio", 0) >= config.volume_confirmation_ratio
+        )
+        confirmations["ADX_Bullish"] = (
+            (frame.get("ADX", 0) >= config.adx_trend_threshold)
+            & (frame.get("ADX_Pos", 0) > frame.get("ADX_Neg", 0))
+        )
+        confirmations["ADX_Bearish"] = (
+            (frame.get("ADX", 0) >= config.adx_trend_threshold)
+            & (frame.get("ADX_Neg", 0) > frame.get("ADX_Pos", 0))
+        )
+        confirmations["Trend_Weak"] = (
+            (frame.get("ADX", 0) <= config.adx_weak_threshold)
+            | ((frame["Close"] < frame["SMA_20"]) & (frame["SMA_20"] < frame["SMA_50"]))
+        )
+        confirmations["Supertrend_Bullish"] = frame.get("Supertrend_Direction", 0) > 0
+        confirmations["Supertrend_Bearish"] = frame.get("Supertrend_Direction", 0) < 0
+        confirmations["VWAP_Bullish"] = frame["Close"] > frame.get("VWAP", frame["Close"])
+        confirmations["VWAP_Bearish"] = frame["Close"] < frame.get("VWAP", frame["Close"])
+        confirmations["Sentiment_Bullish"] = (
+            frame.get("News_Sentiment", 0) >= config.sentiment_threshold
+        )
+        confirmations["Sentiment_Bearish"] = (
+            frame.get("News_Sentiment", 0) <= -config.sentiment_threshold
+        )
+
+        return confirmations.fillna(False).astype(bool)
+
+    def _apply_signal_gap(self, signals: pd.Series) -> pd.Series:
+        filtered = signals.copy()
+        last_by_side = {"BUY": -10_000, "SELL": -10_000}
+        for position, (_, signal) in enumerate(signals.items()):
+            side = "BUY" if signal in {"Buy", "Strong Buy"} else "SELL" if signal in {"Sell", "Strong Sell"} else None
+            if side is None:
+                continue
+            if position - last_by_side[side] < self.config.min_signal_gap:
+                filtered.iat[position] = "Hold"
+            else:
+                last_by_side[side] = position
+        return filtered
+
     @staticmethod
-    def _score_to_signal(score: float) -> str:
-        if score >= 5:
-            return "Strong Buy"
-        if score >= 2:
-            return "Buy"
-        if score <= -5:
-            return "Strong Sell"
-        if score <= -2:
-            return "Sell"
-        return "Hold"
+    def _weighted_score(confirmations: pd.DataFrame, weights: dict[str, float]) -> pd.Series:
+        score = pd.Series(0.0, index=confirmations.index)
+        for column, weight in weights.items():
+            score += confirmations[column].astype(float) * weight
+        return score
 
     @staticmethod
     def _build_reason(row: pd.Series) -> str:
         """Create a compact reason string for dashboards and CSV exports."""
-        reasons: list[str] = []
-        if row.get("MACD_Crossover") == "bullish":
-            reasons.append("bullish MACD crossover")
-        elif row.get("MACD_Crossover") == "bearish":
-            reasons.append("bearish MACD crossover")
-        elif row.get("MACD", 0) > row.get("Signal_Line", 0):
-            reasons.append("MACD above signal")
-        else:
-            reasons.append("MACD below signal")
+        active: list[str] = []
+        labels = {
+            "RSI_Recovering": "RSI recovering from oversold",
+            "RSI_Overbought": "RSI overbought",
+            "MACD_Bullish": "MACD bullish confirmation",
+            "MACD_Bearish": "MACD bearish confirmation",
+            "Price_Above_SMA50": "price above SMA50",
+            "Price_Below_SMA20": "price below SMA20",
+            "Volume_Confirmed": "volume confirmation",
+            "ADX_Bullish": "ADX bullish trend",
+            "ADX_Bearish": "ADX bearish trend",
+            "Trend_Weak": "trend weakness",
+            "Supertrend_Bullish": "Supertrend bullish",
+            "Supertrend_Bearish": "Supertrend bearish",
+            "VWAP_Bullish": "above VWAP",
+            "VWAP_Bearish": "below VWAP",
+            "Sentiment_Bullish": "positive news sentiment",
+            "Sentiment_Bearish": "negative news sentiment",
+        }
+        for column, label in labels.items():
+            if bool(row.get(column, False)):
+                active.append(label)
+        return ", ".join(active[:6]) if active else "No high-confidence confirmation"
 
-        rsi = row.get("RSI")
-        if pd.notna(rsi):
-            if rsi <= 30:
-                reasons.append("RSI oversold")
-            elif rsi >= 70:
-                reasons.append("RSI overbought")
-
-        if row.get("Trend_Confirmed") == "Uptrend":
-            reasons.append("trend up")
-        elif row.get("Trend_Confirmed") == "Downtrend":
-            reasons.append("trend down")
-
-        if row.get("Volume_Ratio", 0) >= 1.5:
-            reasons.append("volume spike")
-
-        return ", ".join(reasons)
+    @staticmethod
+    def _build_explanation(row: pd.Series) -> str:
+        signal = str(row.get("Trade_Signal", "Hold"))
+        confidence = float(row.get("Signal_Confidence", 0.0))
+        reason = str(row.get("Signal_Reason", ""))
+        if signal == "Hold":
+            return (
+                f"Hold with {confidence:.0f}% strongest-side confidence because "
+                "confirmations are not aligned enough for a new trade."
+            )
+        return f"{signal} with {confidence:.0f}% confidence: {reason}."

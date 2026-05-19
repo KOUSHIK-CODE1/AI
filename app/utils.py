@@ -42,6 +42,7 @@ def ensure_project_directories() -> dict[str, Path]:
     """Create the folders used by the dashboard, CLI, and exports."""
     directories = {
         "data": DATA_DIR,
+        "processed_data": DATA_DIR / "processed",
         "outputs": OUTPUTS_DIR,
         "charts": CHARTS_DIR,
         "models": MODELS_DIR,
@@ -127,29 +128,16 @@ def download_stock_data(
     interval: str = "1d",
     save_raw: bool = True,
 ) -> pd.DataFrame:
-    """Download stock data from yfinance and optionally cache the raw CSV."""
-    ensure_project_directories()
-    symbol = normalize_ticker(ticker)
-    logger.info("Downloading %s data: period=%s interval=%s", symbol, period, interval)
+    """Download stock data through the project data pipeline."""
+    from app.data_pipeline import MarketDataPipeline
 
-    data = yf.download(
-        symbol,
+    return MarketDataPipeline().download(
+        ticker=ticker,
         period=period,
         interval=interval,
-        auto_adjust=False,
-        progress=False,
-        threads=False,
+        save_raw=save_raw,
+        save_processed=True,
     )
-    if data.empty:
-        raise ValueError(f"No data returned for ticker '{symbol}'.")
-
-    frame = flatten_yfinance_columns(data, symbol)
-    frame = standardize_ohlcv_columns(frame)
-
-    if save_raw:
-        export_dataframe(frame, DATA_DIR / f"{safe_filename(symbol)}_raw.csv")
-
-    return frame
 
 
 def export_dataframe(data: pd.DataFrame, path: Path) -> Path:
